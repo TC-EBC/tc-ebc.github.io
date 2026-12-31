@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
+  <title>中部即時資訊戰情室｜自動連線中</title>
+  <!-- central-hub-portal-v1 -->
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: #f7f5f0;
+      color: #2f2c27;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft JhengHei", "Noto Sans TC", sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      background: #fdfcfa;
+      border: 1px solid #e6e0d5;
+      border-radius: 16px;
+      padding: 28px 24px;
+      text-align: center;
+      box-shadow: 0 8px 28px rgba(47, 44, 39, 0.06);
+    }
+    .dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #3d7a60;
+      margin-right: 8px;
+      animation: pulse 1.2s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.85); }
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 1.2rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .status {
+      margin: 0 0 18px;
+      font-size: 0.92rem;
+      color: #6b655c;
+      line-height: 1.5;
+    }
+    .actions {
+      display: flex;
+      gap: 10px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    .btn {
+      display: inline-block;
+      padding: 9px 18px;
+      border-radius: 999px;
+      text-decoration: none;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid #356580;
+      background: #356580;
+      color: #fff;
+    }
+    .btn-sub {
+      background: #f3f0e8;
+      color: #4b463f;
+      border-color: #d9d1c3;
+    }
+    .meta {
+      margin-top: 16px;
+      font-size: 0.78rem;
+      color: #8c857a;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1><span class="dot"></span>中部即時資訊戰情室</h1>
+    <p class="status" id="statusText">正在自動連線至今日最新戰情室，請稍候…</p>
+    <div class="actions" id="actions" hidden>
+      <a class="btn" id="goBtn" href="#">立即前往</a>
+      <button type="button" class="btn btn-sub" id="retryBtn">重新連線</button>
+    </div>
+    <p class="meta" id="metaText">提示：請將此頁網址加入書籤，日後無需重傳連結。</p>
+  </main>
+  <script>
+    (async function () {
+      const RAW_JSON = "https://raw.githubusercontent.com/tcebc04/tcebc04.github.io/main/live-url.json";
+      const FALLBACK_URL = "https://senate-andy-spears-boundaries.trycloudflare.com";
+      const params = new URLSearchParams(window.location.search);
+      const page = params.get('page');
+      const customPath = params.get('path');
+      let suffix = '';
+      if (page === 'scenic') {
+        suffix = '/scenic-cams.html';
+      } else if (customPath && customPath.startsWith('/')) {
+        suffix = customPath;
+      }
+
+      const statusEl = document.getElementById('statusText');
+      const metaEl = document.getElementById('metaText');
+      const actionsEl = document.getElementById('actions');
+      const goBtn = document.getElementById('goBtn');
+      const retryBtn = document.getElementById('retryBtn');
+      if (retryBtn) retryBtn.addEventListener('click', () => window.location.reload());
+
+      async function fetchJson(url) {
+        const res = await fetch(url + '?t=' + Date.now(), { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      }
+
+      let data = null;
+      try {
+        data = await fetchJson(RAW_JSON);
+      } catch {
+        try {
+          data = await fetchJson('./live-url.json');
+        } catch {}
+      }
+
+      const baseUrl = String(data?.url || FALLBACK_URL || '').replace(/\/+$/, '');
+      const updatedText = data?.updatedText || '';
+
+      if (!/^https:\/\//.test(baseUrl)) {
+        statusEl.textContent = '目前尚無可用的連線網址，請確認主機電腦是否已啟動戰情室。';
+        actionsEl.hidden = false;
+        goBtn.hidden = true;
+        return;
+      }
+
+      const targetUrl = baseUrl + suffix;
+      goBtn.href = targetUrl;
+      if (updatedText) {
+        metaEl.textContent = '最新通道更新時間：' + updatedText + '（請將此入口頁加入書籤）';
+      }
+      statusEl.textContent = '已找到最新戰情室，正在為您自動跳轉…';
+      actionsEl.hidden = false;
+      window.location.replace(targetUrl);
+    })();
+  </script>
+</body>
+</html>
