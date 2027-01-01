@@ -10,7 +10,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png?v=1" />
   <link rel="icon" type="image/x-icon" href="./favicon.ico?v=1" />
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=1" />
-  <!-- central-hub-portal-v3 -->
+  <!-- central-hub-portal-v4 -->
   <style>
     * { box-sizing: border-box; }
     html, body {
@@ -144,8 +144,18 @@
   <script>
     (async function () {
       const RAW_JSON = "https://raw.githubusercontent.com/TC-EBC/tc-ebc.github.io/main/live-url.json";
-      const FALLBACK_URL = "https://cemetery-anti-realize-discharge.trycloudflare.com";
+      const FALLBACK_URL = "https://camcorders-deemed-post-quantities.trycloudflare.com";
       const SYNC_PREFIX = 'centralHub';
+      const CACHE_KEY = 'portalCacheLastTunnelV1';
+      const WAS_DISCARDED = Boolean(document.wasDiscarded);
+
+      // 宣告活躍 Web Lock，降低 Chrome / Edge 記憶體節省模式誤判為閒置分頁的機率
+      try {
+        if (navigator.locks && typeof navigator.locks.request === 'function') {
+          const lockName = 'central_hub_portal_keepalive_' + Math.random().toString(36).slice(2, 10);
+          navigator.locks.request(lockName, { mode: 'exclusive' }, () => new Promise(() => {}));
+        }
+      } catch {}
 
       const params = new URLSearchParams(window.location.search);
       const page = params.get('page');
@@ -166,9 +176,62 @@
       const actionsEl = document.getElementById('actions');
       const retryBtn = document.getElementById('retryBtn');
       const directBtn = document.getElementById('directBtn');
-      if (retryBtn) retryBtn.addEventListener('click', () => window.location.reload());
 
+      let currentBaseUrl = '';
       let activeTargetOrigin = '';
+      let frameLoaded = false;
+      let frameLoadSeq = 0;
+      let lastHeartbeatAt = Date.now();
+      let streamDisconnectedSince = 0;
+      let lastHealthCheckAt = 0;
+      let isCheckingChannel = false;
+      let offlineRetryTimer = null;
+      let slowLoadTimer = null;
+
+      function readCachedTunnel() {
+        try {
+          const raw = localStorage.getItem(CACHE_KEY);
+          if (!raw) return null;
+          const obj = JSON.parse(raw);
+          if (!obj || typeof obj.url !== 'string' || !/^https:\/\//.test(obj.url)) return null;
+          if (obj.savedAt && (Date.now() - Number(obj.savedAt)) > 24 * 60 * 60 * 1000) return null;
+          return obj;
+        } catch {
+          return null;
+        }
+      }
+
+      function writeCachedTunnel(url, updatedText) {
+        try {
+          localStorage.setItem(CACHE_KEY, JSON.stringify({
+            url,
+            updatedText: updatedText || '',
+            savedAt: Date.now()
+          }));
+        } catch {}
+      }
+
+      function showOverlay(message, { offline = false, showActions = false } = {}) {
+        overlay.hidden = false;
+        overlay.classList.remove('is-hidden');
+        dotEl.classList.toggle('is-offline', Boolean(offline));
+        if (message) statusEl.textContent = message;
+        actionsEl.hidden = !showActions;
+      }
+
+      function hideOverlay() {
+        overlay.classList.add('is-hidden');
+        setTimeout(() => {
+          if (overlay.classList.contains('is-hidden')) overlay.hidden = true;
+        }, 260);
+      }
+
+      function clearOfflineRetry() {
+        if (offlineRetryTimer) {
+          clearInterval(offlineRetryTimer);
+          offlineRetryTimer = null;
+        }
+      }
 
       function collectPersistedStorage() {
         const out = {};
@@ -205,12 +268,36 @@
         if (!msg || typeof msg !== 'object') return;
 
         if (msg.type === 'hub:ready') {
+          lastHeartbeatAt = Date.now();
+          streamDisconnectedSince = 0;
           sendToFrame({
             type: 'portal:init',
             storage: collectPersistedStorage(),
             notifySupported: isNotifySupported(),
-            notifyPermission: getNotifyPerm()
+            notifyPermission: getNotifyPerm(),
+            wasDiscarded: WAS_DISCARDED,
+            portalHost: window.location.hostname || 'tc-ebc.github.io'
           });
+          return;
+        }
+
+        if (msg.type === 'hub:heartbeat') {
+          lastHeartbeatAt = Date.now();
+          if (msg.streamConnected) {
+            streamDisconnectedSince = 0;
+          } else if (!streamDisconnectedSince) {
+            streamDisconnectedSince = Date.now();
+          }
+          return;
+        }
+
+        if (msg.type === 'hub:stream_state') {
+          lastHeartbeatAt = Date.now();
+          if (msg.connected) {
+            streamDisconnectedSince = 0;
+          } else if (!streamDisconnectedSince) {
+            streamDisconnectedSince = Date.now();
+          }
           return;
         }
 
@@ -267,16 +354,36 @@
         }
       });
 
-      async function fetchJson(url) {
-        const res = await fetch(url + '?t=' + Date.now(), { cache: 'no-store' });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        return res.json();
+      async function fetchJson(url, timeoutMs = 6000) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+          const res = await fetch(url + '?t=' + Date.now(), { cache: 'no-store', signal: ctrl.signal });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          return await res.json();
+        } finally {
+          clearTimeout(timer);
+        }
       }
 
-      async function probeBackendAlive(baseUrl) {
+      async function fetchLatestChannel() {
+        try {
+          const data = await fetchJson(RAW_JSON, 6000);
+          if (data && data.url) return data;
+        } catch {}
+        try {
+          const data = await fetchJson('./live-url.json', 5000);
+          if (data && data.url) return data;
+        } catch {}
+        if (FALLBACK_URL) return { url: FALLBACK_URL, updatedText: '' };
+        return null;
+      }
+
+      async function probeBackendAlive(baseUrl, timeoutMs = 4000) {
+        if (!/^https:\/\//.test(String(baseUrl || ''))) return false;
         try {
           const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), 5000);
+          const timer = setTimeout(() => ctrl.abort(), timeoutMs);
           const res = await fetch(baseUrl + '/api/stats?_p=' + Date.now(), {
             cache: 'no-store',
             signal: ctrl.signal
@@ -284,61 +391,196 @@
           clearTimeout(timer);
           return res.ok;
         } catch {
-          return null; // 網路或舊版尚未開 CORS 時仍嘗試載入 iframe
+          return null; // 網路短暫抖動或未開 CORS 時由呼叫端決定是否仍嘗試載入
         }
       }
 
-      let data = null;
-      try {
-        data = await fetchJson(RAW_JSON);
-      } catch {
-        try {
-          data = await fetchJson('./live-url.json');
-        } catch {}
-      }
-
-      const baseUrl = String(data?.url || FALLBACK_URL || '').replace(/\/+$/, '');
-      const updatedText = data?.updatedText || '';
-
-      if (!/^https:\/\//.test(baseUrl)) {
-        dotEl.classList.add('is-offline');
-        statusEl.textContent = '目前尚無可用的連線網址，請確認主機電腦是否已啟動戰情室。';
-        actionsEl.hidden = false;
-        directBtn.hidden = true;
-        return;
-      }
-
-      try { activeTargetOrigin = new URL(baseUrl).origin; } catch {}
-      const targetUrl = baseUrl + suffix;
-      directBtn.href = targetUrl;
-      if (updatedText) {
-        metaEl.textContent = '最新通道同步時間：' + updatedText + '｜本網址永久固定可直接存書籤';
-      }
-
-      const alive = await probeBackendAlive(baseUrl);
-      if (alive === false) {
-        dotEl.classList.add('is-offline');
-        statusEl.textContent = '戰情室主機目前暫時離線（可能正在重開機或休眠中），請稍候幾秒再按重新連線。';
-        actionsEl.hidden = false;
-        return;
-      }
-
-      let loaded = false;
       frame.addEventListener('load', () => {
-        loaded = true;
-        overlay.classList.add('is-hidden');
-        setTimeout(() => { overlay.hidden = true; }, 260);
-      }, { once: true });
-
-      frame.src = targetUrl;
-
-      // 若 8 秒後仍未載入完成，顯示手動重試／另開視窗選項
-      setTimeout(() => {
-        if (!loaded) {
-          statusEl.textContent = '連線時間較長，您可稍候或點下方按鈕重試。';
-          actionsEl.hidden = false;
+        if (!currentBaseUrl) return;
+        frameLoaded = true;
+        lastHeartbeatAt = Date.now();
+        streamDisconnectedSince = 0;
+        if (slowLoadTimer) {
+          clearTimeout(slowLoadTimer);
+          slowLoadTimer = null;
         }
-      }, 8000);
+        hideOverlay();
+      });
+
+      function mountFrame(baseUrl, updatedText, { silentSwitch = false } = {}) {
+        const clean = String(baseUrl || '').replace(/\/+$/, '');
+        if (!/^https:\/\//.test(clean)) return false;
+        clearOfflineRetry();
+        currentBaseUrl = clean;
+        try { activeTargetOrigin = new URL(clean).origin; } catch {}
+        const targetUrl = clean + suffix;
+        directBtn.href = targetUrl;
+        directBtn.hidden = false;
+        if (updatedText) {
+          metaEl.textContent = '最新通道同步時間：' + updatedText + '｜本網址永久固定可直接存書籤';
+        }
+        writeCachedTunnel(clean, updatedText);
+
+        const seq = ++frameLoadSeq;
+        frameLoaded = false;
+        if (!silentSwitch) {
+          showOverlay('正在連線至即時資訊伺服器，請稍候…', { offline: false, showActions: false });
+        }
+        if (slowLoadTimer) clearTimeout(slowLoadTimer);
+        slowLoadTimer = setTimeout(() => {
+          if (seq === frameLoadSeq && !frameLoaded) {
+            showOverlay('連線時間較長，系統仍持續連線中，您也可點下方按鈕重試。', { offline: false, showActions: true });
+          }
+        }, 8000);
+
+        frame.src = targetUrl;
+        return true;
+      }
+
+      function scheduleOfflineAutoRetry() {
+        if (offlineRetryTimer) return;
+        let retryCount = 0;
+        offlineRetryTimer = setInterval(async () => {
+          if (currentBaseUrl && frameLoaded) {
+            clearOfflineRetry();
+            return;
+          }
+          retryCount += 1;
+          statusEl.textContent = '戰情室主機暫時離線，每 5 秒自動重試連線中（第 ' + retryCount + ' 次）…';
+          const fresh = await fetchLatestChannel();
+          const url = String(fresh?.url || '').replace(/\/+$/, '');
+          if (!/^https:\/\//.test(url)) return;
+          const alive = await probeBackendAlive(url, 3500);
+          if (alive === true) {
+            mountFrame(url, fresh?.updatedText || '');
+          }
+        }, 5000);
+      }
+
+      async function checkForChannelSwitch(reason = 'timer') {
+        if (isCheckingChannel || !currentBaseUrl) return;
+        if (!navigator.onLine) return;
+        const now = Date.now();
+        if (reason === 'visible' && (now - lastHealthCheckAt) < 15000) return;
+        isCheckingChannel = true;
+        lastHealthCheckAt = now;
+        try {
+          const curAlive = await probeBackendAlive(currentBaseUrl, 3500);
+          if (curAlive === true) {
+            // 目前通道仍正常，不動畫面避免打擾使用者
+            return;
+          }
+          const fresh = await fetchLatestChannel();
+          const nextUrl = String(fresh?.url || '').replace(/\/+$/, '');
+          if (nextUrl && nextUrl !== currentBaseUrl) {
+            const nextAlive = await probeBackendAlive(nextUrl, 4000);
+            if (nextAlive !== false) {
+              showOverlay('偵測到主機已更新連線通道，正在自動無縫切換…', { offline: false, showActions: false });
+              mountFrame(nextUrl, fresh?.updatedText || '');
+              return;
+            }
+          }
+          // 同通道但剛重啟失敗：若連續斷線超過 45 秒再顯示自動重連提示
+          if (curAlive === false && streamDisconnectedSince > 0 && (now - streamDisconnectedSince) >= 45000) {
+            showOverlay('戰情室主機暫時離線，每 5 秒自動重試連線中…', { offline: true, showActions: true });
+            currentBaseUrl = '';
+            frameLoaded = false;
+            scheduleOfflineAutoRetry();
+          }
+        } finally {
+          isCheckingChannel = false;
+        }
+      }
+
+      if (retryBtn) {
+        retryBtn.addEventListener('click', async () => {
+          clearOfflineRetry();
+          showOverlay('正在重新連線至即時資訊伺服器…', { offline: false, showActions: false });
+          const fresh = await fetchLatestChannel();
+          const url = String(fresh?.url || '').replace(/\/+$/, '');
+          if (!/^https:\/\//.test(url)) {
+            showOverlay('目前尚無可用的連線網址，將每 5 秒自動重試…', { offline: true, showActions: true });
+            scheduleOfflineAutoRetry();
+            return;
+          }
+          const alive = await probeBackendAlive(url, 4000);
+          if (alive === false) {
+            showOverlay('戰情室主機目前仍離線，每 5 秒自動重試連線中…', { offline: true, showActions: true });
+            scheduleOfflineAutoRetry();
+            return;
+          }
+          mountFrame(url, fresh?.updatedText || '');
+        });
+      }
+
+      // 定期巡檢（若內層 SSE 斷線超過 15 秒或超過 70 秒未收到心跳，自動檢查是否換新通道）
+      setInterval(() => {
+        if (!currentBaseUrl || !navigator.onLine) return;
+        const now = Date.now();
+        const disconnectedLong = streamDisconnectedSince > 0 && (now - streamDisconnectedSince) >= 15000;
+        const heartbeatStale = frameLoaded && (now - lastHeartbeatAt) >= 70000;
+        if (disconnectedLong || heartbeatStale) {
+          checkForChannelSwitch('watchdog');
+        }
+      }, 15000);
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          if (currentBaseUrl) checkForChannelSwitch('visible');
+        }
+      });
+
+      window.addEventListener('online', () => {
+        if (currentBaseUrl) checkForChannelSwitch('online');
+      });
+
+      // === 啟動連線：優先驗證本機快取通道秒開，同時背景核對最新 live-url.json ===
+      const latestPromise = fetchLatestChannel();
+      const cached = readCachedTunnel();
+      let mountedFromCache = false;
+
+      if (cached && cached.url) {
+        const cacheAlive = await probeBackendAlive(cached.url, 2200);
+        if (cacheAlive === true) {
+          mountFrame(cached.url, cached.updatedText || '');
+          mountedFromCache = true;
+        }
+      }
+
+      const fresh = await latestPromise;
+      const freshUrl = String(fresh?.url || '').replace(/\/+$/, '');
+      const freshUpdated = fresh?.updatedText || '';
+
+      if (mountedFromCache) {
+        if (freshUrl && freshUrl !== currentBaseUrl) {
+          const freshAlive = await probeBackendAlive(freshUrl, 3500);
+          if (freshAlive !== false) {
+            mountFrame(freshUrl, freshUpdated);
+          }
+        } else if (freshUpdated) {
+          metaEl.textContent = '最新通道同步時間：' + freshUpdated + '｜本網址永久固定可直接存書籤';
+          writeCachedTunnel(currentBaseUrl, freshUpdated);
+        }
+        return;
+      }
+
+      if (!/^https:\/\//.test(freshUrl)) {
+        directBtn.hidden = true;
+        showOverlay('目前尚無可用的連線網址，請確認主機電腦是否已啟動戰情室（每 5 秒自動重試）…', { offline: true, showActions: true });
+        scheduleOfflineAutoRetry();
+        return;
+      }
+
+      const alive = await probeBackendAlive(freshUrl, 4000);
+      if (alive === false) {
+        directBtn.href = freshUrl + suffix;
+        directBtn.hidden = false;
+        showOverlay('戰情室主機目前暫時離線（可能正在重開機或休眠中），每 5 秒自動重試連線中…', { offline: true, showActions: true });
+        scheduleOfflineAutoRetry();
+        return;
+      }
+
+      mountFrame(freshUrl, freshUpdated);
     })();
   </script>
 </body>
